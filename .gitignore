@@ -1,0 +1,6 @@
+leap_outputs/
+__pycache__/
+*.pyc
+.DS_Store
+franklin_county_parcels.csv
+*.csv
