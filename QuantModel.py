@@ -524,7 +524,7 @@ def compute_eligibility_schedule(rng):
 # 4. SINGLE TRIAL SIMULATION
 # ============================================================
 
-def run_single_trial(trial_idx, rng, grant_mode=False):
+def run_single_trial(trial_idx, rng, grant_mode=False, cip_override=None):
     """
     Simulates one complete trial of the LEAP program 2026–2037.
 
@@ -537,7 +537,7 @@ def run_single_trial(trial_idx, rng, grant_mode=False):
       total_loans       : total loans issued
       total_disbursed   : total nominal dollars disbursed
       total_repaid      : total nominal dollars repaid through 2037
-      npv_subsidy       : real economic cost (lifetime NPV of subsidy)
+      npv_subsidy       : PV economic subsidy through 2037 (reserve period only)
     """
     # --- Draw trial-level parameters ---
     uptake_rate    = draw_uptake_rate(rng)
@@ -545,7 +545,11 @@ def run_single_trial(trial_idx, rng, grant_mode=False):
     inherit_rate   = draw_inheritance_rate(rng)
 
     # --- CIP and insurance subtraction ---
-    cip_frac       = rng.uniform(CIP_LOW, CIP_HIGH)
+    # cip_override allows sensitivity runs to fix the CIP rate
+    if cip_override is not None:
+        cip_frac = cip_override
+    else:
+        cip_frac = rng.uniform(CIP_LOW, CIP_HIGH)
     insurance_frac = min(INSURANCE_CURRENT * rng.uniform(0.8, 1.4), INSURANCE_CAP)
     alt_path_frac  = min(cip_frac + insurance_frac, 0.30)
 
@@ -596,20 +600,19 @@ def run_single_trial(trial_idx, rng, grant_mode=False):
         if n_new > 0:
             # Draw latent replacement costs
             latent_mu    = COST_MU_2026 + np.log(1 + cpi_rate) * t
-            raw_costs    = rng.lognormal(latent_mu, COST_SIGMA_2026, n_new)
-            raw_costs    = np.clip(raw_costs, 0, COST_TRUNCATION)
-
-            # Contractor scarcity uplift if above capacity
-            if n_new > CAPACITY_THRESHOLD:
-                raw_costs *= (1 + SCARCITY_PREMIUM)
-
-            # City disbursement = min(lowest of 3 bids, cap)
-            # Simulate 3-bid selection: draw 3 correlated bids, take minimum
+            # Draw 3 independent bids from latent lognormal, take minimum
+            # (bid correlation noted as conservative bias — not modeled due to thin data)
             bids1 = rng.lognormal(latent_mu, COST_SIGMA_2026, n_new)
             bids2 = rng.lognormal(latent_mu, COST_SIGMA_2026, n_new)
             bids3 = rng.lognormal(latent_mu, COST_SIGMA_2026, n_new)
             chosen_bids  = np.minimum(np.minimum(bids1, bids2), bids3)
             chosen_bids  = np.clip(chosen_bids, 0, COST_TRUNCATION)
+
+            # Contractor scarcity uplift applied to chosen bids (affects both cost and gap)
+            if n_new > CAPACITY_THRESHOLD:
+                chosen_bids = chosen_bids * (1 + SCARCITY_PREMIUM)
+                chosen_bids = np.clip(chosen_bids, 0, COST_TRUNCATION)
+
             loan_amounts = np.minimum(chosen_bids, LOAN_CAP).astype(float)
 
             # Gap = true cost - city loan (homeowner's burden)
@@ -627,7 +630,7 @@ def run_single_trial(trial_idx, rng, grant_mode=False):
             final_assessed = assessed[survives]
 
             # Disbursement happens WORK_LAG years after application
-            disburse_year_idx = min(i + int(np.round(WORK_LAG)), N_YEARS - 1)
+            disburse_year_idx = min(i + max(1, int(np.round(WORK_LAG + 0.4999))), N_YEARS - 1)  # ceil-style to avoid banker's rounding
             annual_outflows[disburse_year_idx] += final_amounts.sum()
 
             # Add to active loan registry
@@ -660,44 +663,59 @@ def run_single_trial(trial_idx, rng, grant_mode=False):
             h_inherit = inherit_rate / max(N_YEARS - i, 1)
 
             # Normalize to get discrete probabilities (competing risks)
-            h_total  = h_sale + h_refi + h_heloc + h_inherit
-            h_total  = max(h_total, 1e-6)
+            # Competing risks: annual hazard rates (NOT normalized to 1)
+            # Each is a probability of that event occurring this year
+            # p_no_event is explicit — most loans have no event in any given year
+            # This is the discrete-time survival model analog
+            p_sale_raw    = np.clip(h_sale,    0, 0.20)
+            p_refi_raw    = np.clip(h_refi,    0, 0.12)
+            p_heloc_raw   = np.clip(h_heloc,   0, 0.08)
+            p_inherit_raw = np.clip(h_inherit, 0, 0.05)
 
-            p_sale   = h_sale    / h_total
-            p_refi   = h_refi    / h_total
-            p_heloc  = h_heloc   / h_total
-            p_inherit = h_inherit / h_total
+            # Total event probability (must be < 1; remainder is no-event)
+            p_event_total = min(p_sale_raw + p_refi_raw + p_heloc_raw + p_inherit_raw, 0.90)
+            # Scale individual probs proportionally if total would exceed cap
+            scale = p_event_total / max(p_sale_raw + p_refi_raw + p_heloc_raw + p_inherit_raw, 1e-9)
+            p_sale    = p_sale_raw    * scale
+            p_refi    = p_refi_raw    * scale
+            p_heloc   = p_heloc_raw   * scale
+            p_inherit = p_inherit_raw * scale
+            # p_no_event = 1 - p_event_total (implicit — u > p_event_total means nothing happens)
 
             for loan in active_loans:
                 if loan['repaid']:
                     continue
-                # Skip loans not yet issued
                 if loan['issue_idx'] > i:
                     continue
 
-                # Draw competing risk outcome
+                # Loan age affects hazard (older loans more likely to trigger sale)
+                loan_age = i - loan['issue_idx']
+                age_sale_adj = min(1.0 + loan_age * 0.02, 1.5)  # sale prob rises with loan age
+
                 u = rng.random()
-                if u < p_sale:
-                    # Sale triggers repayment
+                p_s = p_sale * age_sale_adj
+                if u < p_s:
+                    # Sale — triggers repayment
                     annual_inflows[i] += loan['amount']
                     loan['repaid']     = True
                     loan['repay_year'] = year
-                elif u < p_sale + p_refi:
-                    # Refi — triggers repayment unless lien is subordinated
+                elif u < p_s + p_refi:
+                    # Refi — triggers repayment unless lien subordinated
                     if rng.random() > P_SUB_REFI:
                         annual_inflows[i] += loan['amount']
                         loan['repaid']     = True
                         loan['repay_year'] = year
-                elif u < p_sale + p_refi + p_heloc:
+                elif u < p_s + p_refi + p_heloc:
                     # HELOC — triggers repayment unless lien subordinated
                     if rng.random() > P_SUB_HELOC:
                         annual_inflows[i] += loan['amount']
                         loan['repaid']     = True
                         loan['repay_year'] = year
-                elif u < p_sale + p_refi + p_heloc + p_inherit:
-                    # Inheritance — no repayment triggered
+                elif u < p_s + p_refi + p_heloc + p_inherit:
+                    # Inheritance — no repayment
                     loan['repaid']     = True
                     loan['repay_year'] = None
+                # else: no event this year — loan stays open
 
     # --- Compute summary statistics ---
     annual_net         = annual_outflows - annual_inflows
@@ -739,7 +757,7 @@ def run_single_trial(trial_idx, rng, grant_mode=False):
 # ============================================================
 
 def run_simulation(n_trials=N_TRIALS, grant_mode=False, seed=RANDOM_SEED,
-                   p_sub_refi=None, p_sub_heloc=None, label="base"):
+                   p_sub_refi=None, p_sub_heloc=None, label="base", cip_override=None):
     """
     Runs n_trials Monte Carlo trials.
     Returns dict of result arrays across all trials.
@@ -750,6 +768,7 @@ def run_simulation(n_trials=N_TRIALS, grant_mode=False, seed=RANDOM_SEED,
     if p_sub_heloc is not None: P_SUB_HELOC = p_sub_heloc
 
     rng    = np.random.default_rng(seed)
+    _cip_override = cip_override
     mode   = "GRANT" if grant_mode else "LOAN"
     print(f"Running {n_trials:,} trials [{mode} | {label}] ...")
 
@@ -763,7 +782,7 @@ def run_simulation(n_trials=N_TRIALS, grant_mode=False, seed=RANDOM_SEED,
     all_net         = np.zeros((n_trials, N_YEARS))
 
     for i in range(n_trials):
-        res = run_single_trial(i, rng, grant_mode=grant_mode)
+        res = run_single_trial(i, rng, grant_mode=grant_mode, cip_override=_cip_override)
         peak_deficits[i]   = res['peak_deficit']
         total_disbursed[i] = res['total_disbursed']
         total_repaid[i]    = res['total_repaid']
@@ -907,13 +926,9 @@ def run_sensitivity(n_trials=2_000):
     )
 
     # CIP subtraction
-    global CIP_BASE
-    saved_cip = CIP_BASE
-    CIP_BASE = CIP_HIGH
-    low_r = run_simulation(n_trials=n_trials, label="cip_high")
-    CIP_BASE = CIP_LOW
-    high_r = run_simulation(n_trials=n_trials, label="cip_low")
-    CIP_BASE = saved_cip
+    # CIP sensitivity — use cip_override to properly fix the rate
+    low_r  = run_simulation(n_trials=n_trials, label="cip_high", cip_override=CIP_HIGH)
+    high_r = run_simulation(n_trials=n_trials, label="cip_low",  cip_override=CIP_LOW)
     sensitivities['CIP subtraction'] = (
         np.percentile(low_r['peak_deficits'], 95),
         np.percentile(high_r['peak_deficits'], 95)
@@ -1043,15 +1058,28 @@ def plot_tornado(sensitivities, base_p95, out):
     params = [p for _, p in sorted(zip(
         [r[0] + r[1] for r in ranges], params), reverse=True)]
 
+    # Compute x-range to decide label placement
+    all_vals = [v/1e6 for pair in sensitivities.values() for v in pair]
+    x_min = min(all_vals) - 5
+
     for i, param in enumerate(params):
         lo, hi = sensitivities[param]
         lo /= 1e6
         hi /= 1e6
         ax.barh(i, hi - base, left=base, color=COLORS['loan'], alpha=0.7, height=0.6)
         ax.barh(i, lo - base, left=base, color=COLORS['grant'], alpha=0.7, height=0.6)
-        ax.text(max(hi, base) + 0.2, i, f'${hi:.1f}M', va='center', fontsize=9)
-        ax.text(min(lo, base) - 0.2, i, f'${lo:.1f}M', va='center',
-                ha='right', fontsize=9)
+        # Right label — always outside bar on the right
+        ax.text(max(hi, base) + 0.5, i, f'${hi:.1f}M', va='center', fontsize=9)
+        # Left label — if bar extends far left, place it inside the bar
+        # to avoid overlapping the y-axis tick labels
+        bar_width = base - lo
+        if bar_width > 15:  # wide bar — put label inside
+            ax.text(lo + bar_width * 0.15, i, f'${lo:.1f}M',
+                    va='center', ha='left', fontsize=9,
+                    color='white', fontweight='bold')
+        else:
+            ax.text(min(lo, base) - 0.5, i, f'${lo:.1f}M',
+                    va='center', ha='right', fontsize=9)
 
     ax.axvline(base, color=COLORS['neutral'], lw=1.5, ls='--')
     ax.set_yticks(range(len(params)))
