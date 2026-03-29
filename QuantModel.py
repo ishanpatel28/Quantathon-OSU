@@ -121,12 +121,20 @@ CONVERSION = {
     "post_1990": 0.02,
 }
 CONVERSION_UNCERTAINTY = 0.08   # Beta std dev on each rate
+UNKNOWN_ERA_FRACS = {
+    "pre_1940":  0.15,
+    "1940_1962": 0.25,
+    "1963_1975": 0.20,
+    "1976_1990": 0.22,
+    "post_1990": 0.18,
+}
 
 # --- Stage 2: Demand ---
 # Funnel — Source: LEAP Participation sheet (real pilot data)
 FUNNEL_INTERESTED  = 127
 FUNNEL_APPLIED     = 82
 FUNNEL_COMPLETED   = 42
+FUNNEL_IN_PROGRESS = 20
 FUNNEL_WITHDREW    = 18
 FUNNEL_REJECTED    = 2
 FUNNEL_PROACTIVE   = 31
@@ -240,6 +248,8 @@ def load_data():
     print(f"Data directory: {DATA_DIR}")
     print("=" * 60)
 
+    _load_program_inputs()
+    _calibrate_uptake_prior()
     all_bids = _load_quotes()
     _fit_cost_distribution(all_bids)
     _fit_weibull_acs()
@@ -254,6 +264,145 @@ def load_data():
     print(f"  Vasicek:         kappa={VASICEK_KAPPA:.4f}, theta={VASICEK_THETA:.4f}, sigma={VASICEK_SIGMA:.4f}")
     print(f"  Construction CPI: {CPI_BASE*100:.2f}%/yr (empirical from PPIFDC)")
     print("=" * 60 + "\n")
+
+
+def _find_first_numeric_below(sheet, label):
+    """Finds the first numeric value below a label in a raw workbook sheet."""
+    matches = np.argwhere(sheet.astype(str).values == label)
+    if len(matches) == 0:
+        raise KeyError(f"Label not found: {label}")
+
+    row_idx, col_idx = matches[0]
+    for r in range(row_idx + 1, len(sheet)):
+        val = sheet.iat[r, col_idx]
+        if pd.notna(val) and isinstance(val, (int, float, np.integer, np.floating)):
+            return float(val)
+
+    raise ValueError(f"No numeric value found below label: {label}")
+
+
+def _find_last_numeric_in_row(sheet, label):
+    """Finds the last numeric value in the row containing a label."""
+    matches = np.argwhere(sheet.astype(str).values == label)
+    if len(matches) == 0:
+        raise KeyError(f"Row label not found: {label}")
+
+    row_idx = matches[0][0]
+    row = pd.to_numeric(sheet.iloc[row_idx], errors="coerce").dropna()
+    if len(row) == 0:
+        raise ValueError(f"No numeric values found in row: {label}")
+    return float(row.iloc[-1])
+
+
+def _find_first_numeric_near_label(sheet, label, max_row_offset=3, max_col_offset=3):
+    """Finds the first numeric value near a label in semi-structured sheets."""
+    matches = np.argwhere(sheet.astype(str).values == label)
+    if len(matches) == 0:
+        raise KeyError(f"Label not found: {label}")
+
+    row_idx, col_idx = matches[0]
+    max_row = min(row_idx + max_row_offset, len(sheet) - 1)
+    max_col = min(col_idx + max_col_offset, sheet.shape[1] - 1)
+    window = sheet.iloc[row_idx:max_row + 1, col_idx:max_col + 1]
+
+    for r in range(window.shape[0]):
+        for c in range(window.shape[1]):
+            val = window.iat[r, c]
+            if pd.notna(val) and isinstance(val, (int, float, np.integer, np.floating)):
+                return float(val)
+
+    raise ValueError(f"No numeric value found near label: {label}")
+
+
+def _load_program_inputs():
+    """
+    Loads stock, insurance, and participation inputs directly from the workbook.
+    Keeps scenario logic elsewhere, but removes drift between comments and data.
+    """
+    global KNOWN_LEAD, KNOWN_GALVANIZED, KNOWN_ELIGIBLE, UNKNOWN_LINES
+    global INSURANCE_CURRENT
+    global FUNNEL_INTERESTED, FUNNEL_APPLIED, FUNNEL_COMPLETED, FUNNEL_IN_PROGRESS
+    global FUNNEL_WITHDREW, FUNNEL_REJECTED, FUNNEL_PROACTIVE, FUNNEL_LEAK
+    global PROACTIVE_ANNUAL, LEAK_LAMBDA_0
+
+    path = dp("CWP_-_LEAP_Data_v2_3_25_26.xlsx")
+    system = pd.read_excel(path, sheet_name="System Materials", header=None)
+    insurance = pd.read_excel(path, sheet_name="Insurance", header=None)
+    participation = pd.read_excel(path, sheet_name="LEAP Participation", header=None)
+
+    sm = system.iloc[3:, 1:5].copy()
+    sm.columns = ["utility_material", "customer_material", "count", "whole_line_designation"]
+    sm["count"] = pd.to_numeric(sm["count"], errors="coerce")
+    sm = sm.dropna(subset=["count", "whole_line_designation"])
+
+    totals = sm.groupby("whole_line_designation")["count"].sum()
+    KNOWN_GALVANIZED = int(totals.get("Galvanized", 0))
+    KNOWN_LEAD = int(totals.get("Lead", 0))
+    UNKNOWN_LINES = int(totals.get("Unknown", 0))
+    KNOWN_ELIGIBLE = KNOWN_LEAD + KNOWN_GALVANIZED
+
+    active_wsl_policies = _find_last_numeric_in_row(insurance, "WSL")
+    INSURANCE_CURRENT = min(active_wsl_policies / max(KNOWN_ELIGIBLE, 1), INSURANCE_CAP)
+
+    funnel_map = {
+        "# of interested applicants": "FUNNEL_INTERESTED",
+        "# who applied": "FUNNEL_APPLIED",
+        "# of completed loans": "FUNNEL_COMPLETED",
+        "# of in progress loans": "FUNNEL_IN_PROGRESS",
+        "# who applied but decided to not continue with program": "FUNNEL_WITHDREW",
+        "# of rejected applicants": "FUNNEL_REJECTED",
+        "# of proactive loans": "FUNNEL_PROACTIVE",
+        "# of leak loans": "FUNNEL_LEAK",
+    }
+
+    loaded = {}
+    for label, var_name in funnel_map.items():
+        loaded[var_name] = int(_find_first_numeric_near_label(participation, label))
+
+    FUNNEL_INTERESTED = loaded["FUNNEL_INTERESTED"]
+    FUNNEL_APPLIED = loaded["FUNNEL_APPLIED"]
+    FUNNEL_COMPLETED = loaded["FUNNEL_COMPLETED"]
+    FUNNEL_IN_PROGRESS = loaded["FUNNEL_IN_PROGRESS"]
+    FUNNEL_WITHDREW = loaded["FUNNEL_WITHDREW"]
+    FUNNEL_REJECTED = loaded["FUNNEL_REJECTED"]
+    FUNNEL_PROACTIVE = loaded["FUNNEL_PROACTIVE"]
+    FUNNEL_LEAK = loaded["FUNNEL_LEAK"]
+
+    policy_dates = pd.to_datetime(insurance.iloc[14, 2:7], errors="coerce").dropna()
+    if len(policy_dates) >= 2:
+        pilot_years = max((policy_dates.max() - policy_dates.min()).days / 365.25, 1 / 12)
+        PROACTIVE_ANNUAL = max(1, int(round(FUNNEL_PROACTIVE / pilot_years)))
+        LEAK_LAMBDA_0 = max(1, int(round(FUNNEL_LEAK / pilot_years)))
+
+    print(f"\n[Program] Known lead lines:       {KNOWN_LEAD:,}")
+    print(f"[Program] Known galvanized lines: {KNOWN_GALVANIZED:,}")
+    print(f"[Program] Unknown lines:          {UNKNOWN_LINES:,}")
+    print(f"[Program] WSL insurance share:    {INSURANCE_CURRENT*100:.2f}%")
+    print(f"[Program] Pilot funnel: interested={FUNNEL_INTERESTED}, applied={FUNNEL_APPLIED}, "
+          f"completed={FUNNEL_COMPLETED}, in_progress={FUNNEL_IN_PROGRESS}")
+    print(f"[Program] Annualized pilot channels: proactive={PROACTIVE_ANNUAL}, leak={LEAK_LAMBDA_0}")
+
+
+def _calibrate_uptake_prior():
+    """
+    Calibrates the uptake Beta prior from the pilot funnel.
+    Uses partial credit for in-progress loans and intentionally weak prior
+    strength so thin pilot data informs, but does not dominate, the model.
+    """
+    global UPTAKE_ALPHA, UPTAKE_BETA
+
+    if FUNNEL_INTERESTED <= 0:
+        return
+
+    effective_successes = FUNNEL_COMPLETED + 0.5 * FUNNEL_IN_PROGRESS
+    empirical_mean = np.clip(effective_successes / FUNNEL_INTERESTED, 0.05, 0.95)
+    prior_strength = np.clip(FUNNEL_INTERESTED * 0.15, 10.0, 25.0)
+
+    UPTAKE_ALPHA = max(empirical_mean * prior_strength, 1.0)
+    UPTAKE_BETA = max((1 - empirical_mean) * prior_strength, 1.0)
+
+    print(f"[Program] Uptake prior: alpha={UPTAKE_ALPHA:.2f}, beta={UPTAKE_BETA:.2f}, "
+          f"mean={UPTAKE_ALPHA/(UPTAKE_ALPHA + UPTAKE_BETA):.1%}")
 
 
 def _load_quotes():
@@ -356,7 +505,7 @@ def _fit_ppi():
 
 def _load_parcels():
     """Loads Franklin County parcel data if available; updates assessed value stats."""
-    global DEFAULT_ASSESSED_VALUE
+    global DEFAULT_ASSESSED_VALUE, UNKNOWN_ERA_FRACS
     path = dp("franklin_county_parcels.csv")
     if not os.path.exists(path):
         print(f"\n[Parcels] Not found — using default assessed value ${DEFAULT_ASSESSED_VALUE:,}")
@@ -382,8 +531,29 @@ def _load_parcels():
             df['assessed_value'] = pd.to_numeric(df['TOTVALUEBASE'], errors='coerce')
             df = df[df['assessed_value'] > 0]
             DEFAULT_ASSESSED_VALUE = float(df['assessed_value'].median())
+            year_built = pd.to_numeric(df['RESYRBLT'], errors='coerce')
+            era_masks = {
+                "pre_1940": year_built < 1940,
+                "1940_1962": (year_built >= 1940) & (year_built <= 1962),
+                "1963_1975": (year_built >= 1963) & (year_built <= 1975),
+                "1976_1990": (year_built >= 1976) & (year_built <= 1990),
+                "post_1990": year_built > 1990,
+            }
+            valid_years = year_built.notna()
+            if valid_years.any():
+                era_counts = {
+                    era: int(mask[valid_years].sum())
+                    for era, mask in era_masks.items()
+                }
+                total = sum(era_counts.values())
+                if total > 0:
+                    UNKNOWN_ERA_FRACS = {
+                        era: era_counts[era] / total
+                        for era in CONVERSION
+                    }
             print(f"[Parcels] {len(df):,} Columbus residential parcels loaded")
             print(f"[Parcels] Median assessed value: ${DEFAULT_ASSESSED_VALUE:,.0f}")
+            print(f"[Parcels] Era mix for unknown-line calibration: {UNKNOWN_ERA_FRACS}")
     except Exception as e:
         print(f"[Parcels] Warning: {e} — using defaults")
 
@@ -497,17 +667,8 @@ def compute_eligibility_schedule(rng):
         a, b = max(a, 0.5), max(b, 0.5)
         conv[era] = float(np.clip(rng.beta(a, b), 0, 1))
 
-    # Era distribution of unknowns (rough approximation from Columbus housing stock)
-    era_fracs = {
-        "pre_1940":  0.15,
-        "1940_1962": 0.25,
-        "1963_1975": 0.20,
-        "1976_1990": 0.22,
-        "post_1990": 0.18,
-    }
-
     # Weighted average conversion rate
-    avg_conv = sum(era_fracs[e] * conv[e] for e in era_fracs)
+    avg_conv = sum(UNKNOWN_ERA_FRACS[e] * conv[e] for e in UNKNOWN_ERA_FRACS)
 
     # Logistic discovery schedule
     cumulative = np.array([
@@ -633,14 +794,17 @@ def run_single_trial(trial_idx, rng, grant_mode=False, cip_override=None):
             disburse_year_idx = min(i + max(1, int(np.round(WORK_LAG + 0.4999))), N_YEARS - 1)  # ceil-style to avoid banker's rounding
             annual_outflows[disburse_year_idx] += final_amounts.sum()
 
-            # Add to active loan registry
+            # Add to active loan registry. A loan cannot repay until funds are
+            # actually disbursed, so we track the activation year separately.
             for amt, av in zip(final_amounts, final_assessed):
                 active_loans.append({
-                    'issue_idx':  i,
-                    'amount':     amt,
-                    'assessed':   av,
-                    'repaid':     False,
-                    'repay_year': None,
+                    'application_idx': i,
+                    'active_idx':      disburse_year_idx,
+                    'amount':          amt,
+                    'assessed':        av,
+                    'inherited':       False,
+                    'repaid':          False,
+                    'repay_year':      None,
                 })
 
         # --- Process repayments on active loans this year ---
@@ -685,12 +849,13 @@ def run_single_trial(trial_idx, rng, grant_mode=False, cip_override=None):
             for loan in active_loans:
                 if loan['repaid']:
                     continue
-                if loan['issue_idx'] > i:
+                if loan['active_idx'] > i:
                     continue
 
-                # Loan age affects hazard (older loans more likely to trigger sale)
-                loan_age = i - loan['issue_idx']
+                # Loan age is measured from disbursement, not application.
+                loan_age = i - loan['active_idx']
                 age_sale_adj = min(1.0 + loan_age * 0.02, 1.5)  # sale prob rises with loan age
+                loan_p_inherit = 0.0 if loan['inherited'] else p_inherit
 
                 u = rng.random()
                 p_s = p_sale * age_sale_adj
@@ -711,10 +876,10 @@ def run_single_trial(trial_idx, rng, grant_mode=False, cip_override=None):
                         annual_inflows[i] += loan['amount']
                         loan['repaid']     = True
                         loan['repay_year'] = year
-                elif u < p_s + p_refi + p_heloc + p_inherit:
-                    # Inheritance — no repayment
-                    loan['repaid']     = True
-                    loan['repay_year'] = None
+                elif u < p_s + p_refi + p_heloc + loan_p_inherit:
+                    # Inheritance does not forgive the loan. It only defers
+                    # repayment until a later sale or equity-withdrawal event.
+                    loan['inherited'] = True
                 # else: no event this year — loan stays open
 
     # --- Compute summary statistics ---
@@ -763,52 +928,60 @@ def run_simulation(n_trials=N_TRIALS, grant_mode=False, seed=RANDOM_SEED,
     Returns dict of result arrays across all trials.
     """
     global P_SUB_REFI, P_SUB_HELOC
+    saved_sub_refi = P_SUB_REFI
+    saved_sub_heloc = P_SUB_HELOC
 
-    if p_sub_refi  is not None: P_SUB_REFI  = p_sub_refi
-    if p_sub_heloc is not None: P_SUB_HELOC = p_sub_heloc
+    try:
+        if p_sub_refi  is not None:
+            P_SUB_REFI  = p_sub_refi
+        if p_sub_heloc is not None:
+            P_SUB_HELOC = p_sub_heloc
 
-    rng    = np.random.default_rng(seed)
-    _cip_override = cip_override
-    mode   = "GRANT" if grant_mode else "LOAN"
-    print(f"Running {n_trials:,} trials [{mode} | {label}] ...")
+        rng    = np.random.default_rng(seed)
+        _cip_override = cip_override
+        mode   = "GRANT" if grant_mode else "LOAN"
+        print(f"Running {n_trials:,} trials [{mode} | {label}] ...")
 
-    peak_deficits   = np.zeros(n_trials)
-    total_disbursed = np.zeros(n_trials)
-    total_repaid    = np.zeros(n_trials)
-    npv_subsidies   = np.zeros(n_trials)
-    total_loans_arr = np.zeros(n_trials)
-    all_outflows    = np.zeros((n_trials, N_YEARS))
-    all_inflows     = np.zeros((n_trials, N_YEARS))
-    all_net         = np.zeros((n_trials, N_YEARS))
+        peak_deficits   = np.zeros(n_trials)
+        total_disbursed = np.zeros(n_trials)
+        total_repaid    = np.zeros(n_trials)
+        npv_subsidies   = np.zeros(n_trials)
+        total_loans_arr = np.zeros(n_trials)
+        all_outflows    = np.zeros((n_trials, N_YEARS))
+        all_inflows     = np.zeros((n_trials, N_YEARS))
+        all_net         = np.zeros((n_trials, N_YEARS))
 
-    for i in range(n_trials):
-        res = run_single_trial(i, rng, grant_mode=grant_mode, cip_override=_cip_override)
-        peak_deficits[i]   = res['peak_deficit']
-        total_disbursed[i] = res['total_disbursed']
-        total_repaid[i]    = res['total_repaid']
-        npv_subsidies[i]   = res['npv_subsidy']
-        total_loans_arr[i] = res['total_loans']
-        all_outflows[i]    = res['annual_outflows']
-        all_inflows[i]     = res['annual_inflows']
-        all_net[i]         = res['annual_net']
+        for i in range(n_trials):
+            res = run_single_trial(i, rng, grant_mode=grant_mode, cip_override=_cip_override)
+            peak_deficits[i]   = res['peak_deficit']
+            total_disbursed[i] = res['total_disbursed']
+            total_repaid[i]    = res['total_repaid']
+            npv_subsidies[i]   = res['npv_subsidy']
+            total_loans_arr[i] = res['total_loans']
+            all_outflows[i]    = res['annual_outflows']
+            all_inflows[i]     = res['annual_inflows']
+            all_net[i]         = res['annual_net']
 
-        if (i + 1) % 2000 == 0:
-            print(f"  {i+1:,}/{n_trials:,} trials complete ...")
+            if (i + 1) % 2000 == 0:
+                print(f"  {i+1:,}/{n_trials:,} trials complete ...")
 
-    print(f"  Done.")
-    return {
-        'peak_deficits':   peak_deficits,
-        'total_disbursed': total_disbursed,
-        'total_repaid':    total_repaid,
-        'npv_subsidies':   npv_subsidies,
-        'total_loans':     total_loans_arr,
-        'all_outflows':    all_outflows,
-        'all_inflows':     all_inflows,
-        'all_net':         all_net,
-        'grant_mode':      grant_mode,
-        'label':           label,
-        'n_trials':        n_trials,
-    }
+        print(f"  Done.")
+        return {
+            'peak_deficits':   peak_deficits,
+            'total_disbursed': total_disbursed,
+            'total_repaid':    total_repaid,
+            'npv_subsidies':   npv_subsidies,
+            'total_loans':     total_loans_arr,
+            'all_outflows':    all_outflows,
+            'all_inflows':     all_inflows,
+            'all_net':         all_net,
+            'grant_mode':      grant_mode,
+            'label':           label,
+            'n_trials':        n_trials,
+        }
+    finally:
+        P_SUB_REFI = saved_sub_refi
+        P_SUB_HELOC = saved_sub_heloc
 
 
 # ============================================================
@@ -849,7 +1022,7 @@ def compute_outputs(loan_results, grant_results):
     print(f"  Mean:         ${loan_reserve['mean']/1e6:.2f}M")
     print(f"  Median:       ${loan_reserve['median']/1e6:.2f}M")
     print(f"  90th pct:     ${loan_reserve['p90']/1e6:.2f}M")
-    print(f"  95th pct:     ${loan_reserve['p95']/1e6:.2f}M  ← PRIMARY ANSWER")
+    print(f"  95th pct:     ${loan_reserve['p95']/1e6:.2f}M  <- PRIMARY ANSWER")
     print(f"  99th pct:     ${loan_reserve['p99']/1e6:.2f}M")
     print(f"\nGRANT MODEL — Required 2026 Reserve (no repayments)")
     print(f"  Mean:         ${grant_reserve['mean']/1e6:.2f}M")
@@ -1289,44 +1462,43 @@ def main():
     # Step 4: Compute and print outputs
     outputs = compute_outputs(loan_results, grant_results)
 
-    # Step 5: Sensitivity analysis
-    sensitivities, base_p95 = run_sensitivity(n_trials=2_000)
+    # Bootstrap CIs
+    print("\nComputing bootstrap CIs ...")
+    boot_rng = np.random.default_rng(42)
+    idx = boot_rng.integers(0, N_TRIALS, size=(10000, N_TRIALS))
+    samples = loan_results['peak_deficits'][idx]
+    boot_means = samples.mean(axis=1)
+    boot_p95 = np.percentile(samples, 95, axis=1)
+    print(f"CI on mean:     [${np.percentile(boot_means,2.5)/1e6:.2f}M, ${np.percentile(boot_means,97.5)/1e6:.2f}M]")
+    print(f"CI on 95th pct: [${np.percentile(boot_p95,2.5)/1e6:.2f}M, ${np.percentile(boot_p95,97.5)/1e6:.2f}M]")
 
-    # Step 6: Generate all visualizations
-    print("\nGenerating visualizations ...")
-    plot_distribution(loan_results, grant_results,
-                      op("1_distribution_loan_vs_grant.png"))
-    plot_cashflows(outputs,
-                   op("2_annual_cashflows.png"))
-    plot_tornado(sensitivities, base_p95,
-                 op("3_sensitivity_tornado.png"))
-    plot_inflation_erosion(
-                 op("4_inflation_cap_erosion.png"))
-    plot_qq(     op("5_qq_plots.png"))
-    plot_loan_vs_grant(outputs,
-                       op("6_loan_vs_grant_comparison.png"))
-    plot_subordination_sensitivity(
-                       op("7_subordination_sensitivity.png"))
+    # Step 5: Sensitivity analysis — comment out to skip
+    # sensitivities, base_p95 = run_sensitivity(n_trials=2_000)
+
+    # Step 6: Generate all visualizations — comment out to skip
+    # print("\nGenerating visualizations ...")
+    # plot_distribution(loan_results, grant_results, op("1_distribution_loan_vs_grant.png"))
+    # plot_cashflows(outputs, op("2_annual_cashflows.png"))
+    # plot_tornado(sensitivities, base_p95, op("3_sensitivity_tornado.png"))
+    # plot_inflation_erosion(op("4_inflation_cap_erosion.png"))
+    # plot_qq(op("5_qq_plots.png"))
+    # plot_loan_vs_grant(outputs, op("6_loan_vs_grant_comparison.png"))
+    # plot_subordination_sensitivity(op("7_subordination_sensitivity.png"))
 
     # Step 7: Final recommendation
     loan_p95  = outputs['loan_reserve']['p95']
     loan_mean = outputs['loan_reserve']['mean']
-    print(f"""
-╔══════════════════════════════════════════════════════════════╗
-║           FINAL FUNDING RECOMMENDATION                       ║
-╠══════════════════════════════════════════════════════════════╣
-║  Recommended 2026 reserve (95th pct, loan model):            ║
-║    ${loan_p95/1e6:>8.2f}M                                          ║
-║                                                              ║
-║  Expected reserve needed (mean, loan model):                 ║
-║    ${loan_mean/1e6:>8.2f}M                                          ║
-║                                                              ║
-║  Grant model equivalent (95th pct):                          ║
-║    ${outputs['grant_reserve']['p95']/1e6:>8.2f}M                                          ║
-║                                                              ║
-║  Outputs saved to: {OUT_DIR:<41}║
-╚══════════════════════════════════════════════════════════════╝
-""")
+    print("\n" + "=" * 60)
+    print("FINAL FUNDING RECOMMENDATION")
+    print("=" * 60)
+    print("Recommended 2026 reserve (95th pct, loan model):")
+    print(f"  ${loan_p95/1e6:,.2f}M")
+    print("Expected reserve needed (mean, loan model):")
+    print(f"  ${loan_mean/1e6:,.2f}M")
+    print("Grant model equivalent (95th pct):")
+    print(f"  ${outputs['grant_reserve']['p95']/1e6:,.2f}M")
+    print(f"Outputs saved to: {OUT_DIR}")
+    print("=" * 60)
 
 
 if __name__ == "__main__":
